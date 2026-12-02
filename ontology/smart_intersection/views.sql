@@ -1,6 +1,8 @@
 -- 스마트교차로 온톨로지 v2 DuckDB 조회 뷰 (store 스키마 onto_v2)
 -- 원본 정의: ontology/smart_intersection/ontology.yaml
 -- 적재 테이블(onto_v2.m_*)은 회사 DB CRSRD 마스터의 읽기 전용 사본이다. 이 파일은 뷰만 만든다.
+-- 예외: onto_v2.m_camera_its는 회사 DB가 아니라 민호님 엑셀(민호님_첨부_1202.xlsx, 카메라별 시트)에서 적재한 ITS 카메라 매핑 테이블이다(적재 규칙은 ontology.yaml classes.CollectionCamera).
+-- 2026-12-02 결정(민호님 확인 15:14/15:22): 수집 카메라 = 엑셀 CR. v_approach_collection_camera(새 뷰).
 -- 실행: DuckDB에서 한 번 실행. 이미 있는 이름은 덮어쓰지 않도록 CREATE VIEW(OR REPLACE 없음)를 쓴다.
 -- 이미 만든 store에서 뷰를 바꿀 때: OR REPLACE를 쓰지 않고, 바뀐 뷰만 한 트랜잭션 안에서 DROP VIEW 후 이 파일의 CREATE VIEW를 의존 순서대로 실행한다.
 -- 2026-11-26 미확인 결정 반영: v_lane(코드표 이름, 06~10 제외), v_camera(역할 구분 안 함), v_approach_camera(새 뷰), v_unconfirmed(중복 키만).
@@ -168,6 +170,40 @@ FROM onto_v2.v_approach_key k
 LEFT JOIN onto_v2.m_cmr_inf m ON m.node_id = k.node_id AND m.acsr_id = k.acsr_id
                               AND NOT EXISTS (SELECT 1 FROM onto_v2.v_camera_exception ce WHERE ce.cmr_id = m.cmr_id)
 GROUP BY k.node_id, k.acsr_id, k.approach_key, k.crsrd_nm, k.direction_label, k.human_key, k.key_status;
+
+-- 수집 카메라(교통량 수집) 접근로별: 접근로 키당 1행(1,030행). 근거: 민호님 확인 2026-12-02 15:14/15:22.
+--   기준(15:14): 민호님 엑셀(민호님_첨부_1202.xlsx) 카메라유형 '교차로'(CR) 카메라만 수집 카메라다. 이름에 4K가 있어도 CR이면 포함.
+--   가상·과포화 카메라와 엑셀에 없는 카메라는 수집 카메라가 아니다. 이름의 '-교-' 여부로 고르지 않는다.
+--   접근로 연결은 엑셀 CAM_DESP_WEB 매칭 접근로(m_camera_its.acsr_id, K2)로 한다. 카메라 기준 접근로(acsr_id_camera, K3)는 검증용.
+--   2대인 접근로(multi_camera_flag = true, 12곳)는 두 대 모두 수집 카메라다(확정 15:22, 미정 아님).
+--   매핑 테이블 onto_v2.m_camera_its는 엑셀 1,476대 전부(is_collection true 1,038 / false 438). 이 뷰는 is_collection = true만 쓴다.
+--   collection_note: 수집 카메라가 0대인 접근로만 사유를 적는다(민호님 확인된 '카메라 없음'이면 그 문구, 아니면 DB 연결 카메라 수).
+CREATE VIEW onto_v2.v_approach_collection_camera AS
+WITH c AS (
+  SELECT t.its_camera_id, t.cmr_id, t.node_id, t.acsr_id, t.acsr_id_camera,
+         EXISTS (SELECT 1 FROM onto_v2.m_cmr_inf m WHERE m.cmr_id = t.cmr_id) AS in_master
+  FROM onto_v2.m_camera_its t
+  WHERE t.is_collection AND t.acsr_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM onto_v2.v_camera_exception ce WHERE ce.cmr_id = t.cmr_id)
+)
+SELECT k.node_id, k.acsr_id, k.approach_key, k.crsrd_nm, k.direction_label, k.human_key,
+       count(c.its_camera_id) AS collection_camera_count,
+       coalesce(list(c.its_camera_id ORDER BY c.its_camera_id) FILTER (WHERE c.its_camera_id IS NOT NULL), []) AS collection_its_ids,
+       coalesce(list(c.cmr_id ORDER BY c.its_camera_id) FILTER (WHERE c.cmr_id IS NOT NULL), []) AS collection_cmr_ids,
+       (count(c.its_camera_id) >= 2) AS multi_camera_flag,
+       CASE WHEN count(c.its_camera_id) > 0 THEN '엑셀 CR(교차로) 카메라, CAM_DESP_WEB 접근로 매칭(K2)' END AS collection_basis,
+       CASE WHEN count(c.its_camera_id) = 0 THEN '수집 카메라 없음'
+            WHEN count(c.its_camera_id) = 1 THEN '수집 카메라 1대'
+            ELSE '수집 카메라 ' || count(c.its_camera_id) || '대(모두 수집, 민호님 확정 2026-12-02 15:22)' END AS collection_status,
+       count(c.its_camera_id) FILTER (WHERE c.acsr_id_camera IS NOT NULL AND c.acsr_id_camera <> c.acsr_id) AS k3_mismatch_count,
+       count(c.its_camera_id) FILTER (WHERE NOT c.in_master) AS not_in_master_count,
+       k.key_status,
+       CASE WHEN count(c.its_camera_id) = 0
+            THEN coalesce(ac.camera_note, '엑셀 CR(WEB 매칭) 카메라 없음. DB 연결 카메라 ' || ac.camera_count || '대') END AS collection_note
+FROM onto_v2.v_approach_key k
+LEFT JOIN c ON c.node_id = k.node_id AND c.acsr_id = k.acsr_id
+LEFT JOIN onto_v2.v_approach_camera ac ON ac.node_id = k.node_id AND ac.acsr_id = k.acsr_id
+GROUP BY k.node_id, k.acsr_id, k.approach_key, k.crsrd_nm, k.direction_label, k.human_key, k.key_status, ac.camera_note, ac.camera_count;
 
 -- 방향(접근로)별 신호 조건(현재값). 시간 단위 이력은 회사 DB L_KHCM_CRSRD_ACSR_SGNL_CNDT_15MI/1HH.
 CREATE VIEW onto_v2.v_approach_signal AS

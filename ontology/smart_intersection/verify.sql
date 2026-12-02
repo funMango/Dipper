@@ -13,7 +13,9 @@ UNION ALL SELECT 'v_bearing', count(*) FROM onto_v2.v_bearing
 UNION ALL SELECT 'v_approach_camera', count(*) FROM onto_v2.v_approach_camera
 UNION ALL SELECT 'v_unconfirmed', count(*) FROM onto_v2.v_unconfirmed
 UNION ALL SELECT 'v_excluded_approach', count(*) FROM onto_v2.v_excluded_approach
-UNION ALL SELECT 'v_camera_exception', count(*) FROM onto_v2.v_camera_exception;
+UNION ALL SELECT 'v_camera_exception', count(*) FROM onto_v2.v_camera_exception
+UNION ALL SELECT 'm_camera_its', count(*) FROM onto_v2.m_camera_its
+UNION ALL SELECT 'v_approach_collection_camera', count(*) FROM onto_v2.v_approach_collection_camera;
 -- 2026-11-26 결정 반영 확인 (기대값: 차로 마스터 2709 / v_lane 2347 / 코드 밖 0 / 이름 없음 0 / 무시 362)
 SELECT (SELECT count(*) FROM onto_v2.m_crsrd_lane_inf) AS lane_master,
        (SELECT count(*) FROM onto_v2.v_lane) AS v_lane,
@@ -62,3 +64,51 @@ SELECT i.node_id, i.crsrd_nm, i.approach_count,
        i.intersection_note,
        (SELECT count(*) FROM onto_v2.v_intersection WHERE intersection_note IS NOT NULL) AS note_rows
 FROM onto_v2.v_intersection i WHERE i.intersection_note IS NOT NULL ORDER BY i.node_id;
+-- 수집 카메라 매핑 테이블 (기대값: 1476행 / 수집 1038 / 비수집 438 / 교차로 1038·과포화 149·도로구간 289 / cmr_id 빈 행 0 / 이름 일치로 채운 3 / its_camera_id 중복 0)
+SELECT count(*) AS its_rows,
+       count(*) FILTER (WHERE is_collection) AS collection,
+       count(*) FILTER (WHERE NOT is_collection) AS non_collection,
+       count(*) FILTER (WHERE its_type_group = '교차로') AS g_cross,
+       count(*) FILTER (WHERE its_type_group = '과포화') AS g_ovr,
+       count(*) FILTER (WHERE its_type_group = '도로구간') AS g_link,
+       count(*) FILTER (WHERE cmr_id IS NULL) AS no_cmr_id,
+       count(*) FILTER (WHERE cmr_id_source <> '엑셀 OLD ID') AS name_resolved,
+       count(*) - count(DISTINCT its_camera_id) AS dup_its
+FROM onto_v2.m_camera_its;
+-- 수집 여부는 엑셀 CR과 같아야 함 (기대값: 0)
+SELECT count(*) AS collection_flag_mismatch FROM onto_v2.m_camera_its WHERE is_collection <> (its_type_group = '교차로');
+-- 접근로별 수집 카메라 (기대값: 1030행 / 카메라 합 1035 / 1대 1011 / 2대 12 / 0대 7 / 3대 이상 0 / multi_camera_flag 12 / K3 다름 14 / 마스터에 없음 1 / 0대 사유 빈 행 0)
+SELECT count(*) AS approaches, sum(collection_camera_count) AS cameras,
+       count(*) FILTER (WHERE collection_camera_count = 1) AS one,
+       count(*) FILTER (WHERE collection_camera_count = 2) AS two,
+       count(*) FILTER (WHERE collection_camera_count = 0) AS zero,
+       count(*) FILTER (WHERE collection_camera_count > 2) AS three_plus,
+       count(*) FILTER (WHERE multi_camera_flag) AS multi_flag,
+       sum(k3_mismatch_count) AS k3_mismatch,
+       sum(not_in_master_count) AS not_in_master,
+       count(*) FILTER (WHERE collection_camera_count = 0 AND collection_note IS NULL) AS zero_without_note
+FROM onto_v2.v_approach_collection_camera;
+-- 수집 카메라 0대 접근로 7곳 (기대값: BC001N0071/ACSR000004, BC001N0087/ACSR000001, BC001N0087/ACSR000002, BC001N0160/ACSR000002, BC002N0222/ACSR000001, BC002N0274/ACSR000001, BC002N0283/ACSR000004)
+SELECT node_id, acsr_id, crsrd_nm, direction_label, collection_note
+FROM onto_v2.v_approach_collection_camera WHERE collection_camera_count = 0 ORDER BY node_id, acsr_id;
+-- 수집 카메라 2대 접근로 12곳 (기대값: 12행, 모두 multi_camera_flag true)
+SELECT node_id, acsr_id, crsrd_nm, direction_label, collection_its_ids, collection_cmr_ids, collection_status
+FROM onto_v2.v_approach_collection_camera WHERE multi_camera_flag ORDER BY node_id, acsr_id;
+-- 가상·과포화 제외 확인 (기대값: 수집 카메라 중 m_cmr_inf에서 VRTL_CMR_YN='Y' 또는 OVR_STT_YN='Y'인 것 0)
+SELECT count(*) AS collection_vrtl_or_ovr
+FROM onto_v2.m_camera_its t JOIN onto_v2.m_cmr_inf m USING (cmr_id)
+WHERE t.is_collection AND (m.vrtl_cmr_yn = 'Y' OR m.ovr_stt_yn = 'Y');
+
+-- TM306CR04W는 수집 카메라로 유지 (기대값: 1행, is_collection, cmr_id=BC002P1110, 마스터 0)
+SELECT count(*) AS rows,
+       count(*) FILTER (WHERE is_collection AND cmr_id = 'BC002P1110') AS collection_ok,
+       (SELECT count(*) FROM onto_v2.m_cmr_inf WHERE cmr_id = 'BC002P1110') AS in_master
+FROM onto_v2.m_camera_its WHERE its_camera_id = 'TM306CR04W';
+-- 접근로 없는 CR 3대는 그대로 둠 (기대값: 3행, 모두 is_collection, acsr_id 없음, 이 3대 외 수집이면서 접근로 없는 행 0)
+SELECT count(*) AS rows,
+       count(*) FILTER (WHERE is_collection) AS collection,
+       count(*) FILTER (WHERE acsr_id IS NULL) AS no_acsr,
+       (SELECT count(*) FROM onto_v2.m_camera_its WHERE is_collection AND acsr_id IS NULL
+          AND its_camera_id NOT IN ('TM249CR01N', 'TM308CR01N', 'TM599CR01N')) AS other_collection_no_acsr
+FROM onto_v2.m_camera_its
+WHERE its_camera_id IN ('TM249CR01N', 'TM308CR01N', 'TM599CR01N');
